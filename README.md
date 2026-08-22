@@ -1,5 +1,5 @@
 # comfyui-anima-3-8B
-
+https://huggingface.co/lylogummy/Anima-3.8B
 A small ComfyUI node package for Anima 3.8B/Pro52 conditioning with the
 Qwen3.5 4B text encoder and progressive-cross adapter.
 
