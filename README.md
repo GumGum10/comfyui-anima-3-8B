@@ -11,6 +11,9 @@ This package registers only:
 
 ## Installation
 
+Use a current ComfyUI build with native Anima support (`comfy.ldm.anima`). Update
+ComfyUI first if that module is missing.
+
 Clone the repository into `ComfyUI/custom_nodes`:
 
 ```powershell
