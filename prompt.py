@@ -6,7 +6,7 @@ import os
 import torch
 import torch.nn.functional as F
 import safetensors.torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 
 import comfy.model_management
 import comfy.ops
@@ -22,7 +22,7 @@ LAYER_INDICES = (7, 15, 23, 31)
 def adapter_candidates():
     candidates = []
     for name in folder_paths.get_filename_list("text_encoders"):
-        if "expanded_adapter" not in name.lower() or not name.lower().endswith(".safetensors"):
+        if not name.lower().endswith(".safetensors"):
             continue
         path = folder_paths.get_full_path("text_encoders", name)
         if path is None or not os.path.isfile(path):
@@ -37,7 +37,7 @@ def adapter_candidates():
                     continue
                 if any(key.startswith("anchor_deviation") for key in keys):
                     continue
-        except (OSError, ValueError):
+        except (OSError, ValueError, SafetensorError):
             continue
         candidates.append(name)
     return sorted(candidates) or ["qwen35_expanded_adapter.safetensors"]
