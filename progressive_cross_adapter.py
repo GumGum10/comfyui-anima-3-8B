@@ -23,9 +23,20 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
         semantic_source_dim: int,
         layer_indices: Sequence[int],
         operations,
+        register_native_adapter: bool = True,
     ) -> None:
         super().__init__()
-        self.native_adapter = native_adapter
+        if register_native_adapter:
+            self.native_adapter = native_adapter
+            object.__setattr__(self, "_unregistered_native_adapter", None)
+        else:
+            # Keep the shared module reachable without registering it as a child.
+            # It remains owned, moved and serialized exactly once by the DiT.
+            object.__setattr__(
+                self,
+                "_unregistered_native_adapter",
+                native_adapter,
+            )
         self.layer_indices = tuple(int(index) for index in layer_indices)
         model_dim = native_adapter.embed.weight.shape[1]
         num_heads = native_adapter.blocks[0].self_attn.n_heads
@@ -66,6 +77,14 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
             self._initialize_from_native()
         self.set_trainability()
 
+    def get_native_adapter(self) -> nn.Module:
+        native_adapter = getattr(self, "native_adapter", None)
+        if native_adapter is None:
+            native_adapter = self._unregistered_native_adapter
+        if native_adapter is None:
+            raise RuntimeError("The embedded Anima native adapter is no longer available.")
+        return native_adapter
+
     def _has_unmaterialized_parameters(self) -> bool:
         return any(
             hasattr(module, "weight") and module.weight is None
@@ -74,8 +93,9 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
 
     @torch.no_grad()
     def _initialize_from_native(self) -> None:
+        native_adapter = self.get_native_adapter()
         for native, query_norm, source_norm, attention in zip(
-            self.native_adapter.blocks,
+            native_adapter.blocks,
             self.query_norms,
             self.source_norms,
             self.semantic_attentions,
@@ -101,7 +121,7 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
     def set_trainability(self, gates_only: bool = False) -> None:
         if gates_only:
             raise ValueError("ProgressiveQwen35CrossAdapter has no gates")
-        self.native_adapter.requires_grad_(False)
+        self.get_native_adapter().requires_grad_(False)
         for name, parameter in self.named_parameters():
             parameter.requires_grad_(not name.startswith("native_adapter."))
 
@@ -144,8 +164,9 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
         native_source_mask = self._attention_mask(native_source_mask)
         semantic_source_mask = self._attention_mask(semantic_source_mask)
 
-        x = self.native_adapter.in_proj(
-            self.native_adapter.embed(
+        native_adapter = self.get_native_adapter()
+        x = native_adapter.in_proj(
+            native_adapter.embed(
                 target_input_ids, out_dtype=native_source.dtype
             )
         )
@@ -156,12 +177,12 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
         semantic_positions = torch.arange(
             semantic_hidden_states[0].shape[1], device=x.device
         ).unsqueeze(0)
-        query_rope = self.native_adapter.rotary_emb(x, query_positions)
-        native_rope = self.native_adapter.rotary_emb(x, native_positions)
-        semantic_rope = self.native_adapter.rotary_emb(x, semantic_positions)
+        query_rope = native_adapter.rotary_emb(x, query_positions)
+        native_rope = native_adapter.rotary_emb(x, native_positions)
+        semantic_rope = native_adapter.rotary_emb(x, semantic_positions)
         mix = self.layer_mix_logits.float().softmax(dim=-1).to(dtype=x.dtype)
 
-        for index, native_block in enumerate(self.native_adapter.blocks):
+        for index, native_block in enumerate(native_adapter.blocks):
             x = native_block(
                 x,
                 native_source,
@@ -182,7 +203,7 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
                     position_embeddings_context=semantic_rope,
                 )
 
-        return self.native_adapter.norm(self.native_adapter.out_proj(x))
+        return native_adapter.norm(native_adapter.out_proj(x))
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         return {
@@ -217,7 +238,10 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
         self.set_trainability()
 
     def parameter_report(self) -> dict[str, int]:
-        frozen = sum(parameter.numel() for parameter in self.native_adapter.parameters())
+        frozen = sum(
+            parameter.numel()
+            for parameter in self.get_native_adapter().parameters()
+        )
         trainable = sum(
             parameter.numel() for parameter in self.parameters()
             if parameter.requires_grad
@@ -237,4 +261,3 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
 
     def anchor_profile(self) -> dict:
         return {}
-

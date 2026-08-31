@@ -13,9 +13,12 @@ import comfy.ops
 import folder_paths
 
 from .progressive_cross_adapter import ProgressiveQwen35CrossAdapter
+from .semantic_v2_runtime import emit_conditioning, load_adapter
 
 logger = logging.getLogger(__name__)
 EXPECTED_ARCHITECTURE = "anima_progressive_qwen35_cross_adapter_v1"
+V2_ARCHITECTURE = "anima_qwen35_quality_anchored_semantic_connector_v2"
+SUPPORTED_ARCHITECTURES = {EXPECTED_ARCHITECTURE, V2_ARCHITECTURE}
 LAYER_INDICES = (7, 15, 23, 31)
 
 
@@ -31,11 +34,18 @@ def adapter_candidates():
             with safe_open(path, framework="pt", device="cpu") as checkpoint:
                 metadata = checkpoint.metadata() or {}
                 keys = checkpoint.keys()
-                if metadata.get("architecture") != EXPECTED_ARCHITECTURE:
+                if metadata.get("architecture") not in SUPPORTED_ARCHITECTURES:
                     continue
-                if any(key.startswith("timestep_gates.") for key in keys):
+                is_v2 = metadata.get("architecture") == V2_ARCHITECTURE
+                if not is_v2 and any(key.startswith("timestep_gates.") for key in keys):
                     continue
-                if any(key.startswith("anchor_deviation") for key in keys):
+                if not is_v2 and any(key.startswith("anchor_deviation") for key in keys):
+                    continue
+                # Joint training checkpoints also contain absolute DiT block
+                # weights. They must first be materialized into a MODEL + clean
+                # adapter pair; offering them here leads to a misleading adapter
+                # state-dict mismatch and, worse, would omit the trained DiT.
+                if any(key.startswith("dit_blocks.") for key in keys):
                     continue
         except (OSError, ValueError, SafetensorError):
             continue
@@ -146,15 +156,22 @@ class AnimaQwen35UnifiedPrompt:
             metadata = checkpoint.metadata() or {}
             keys = set(checkpoint.keys())
         architecture = metadata.get("architecture", "")
-        if architecture != EXPECTED_ARCHITECTURE:
+        if architecture not in SUPPORTED_ARCHITECTURES:
             raise RuntimeError(
                 f"{adapter_name} uses {architecture or 'no architecture metadata'}; "
-                f"expected {EXPECTED_ARCHITECTURE}."
+                f"expected one of {sorted(SUPPORTED_ARCHITECTURES)}."
             )
-        if any(key.startswith("timestep_gates.") for key in keys):
+        is_v2 = architecture == V2_ARCHITECTURE
+        if not is_v2 and any(key.startswith("timestep_gates.") for key in keys):
             raise RuntimeError("Timestep-gated adapters are not supported by this node.")
-        if any(key.startswith("anchor_deviation") for key in keys):
+        if not is_v2 and any(key.startswith("anchor_deviation") for key in keys):
             raise RuntimeError("De-anchored adapters are not supported by this node.")
+        if any(key.startswith("dit_blocks.") for key in keys):
+            raise RuntimeError(
+                f"{adapter_name} is a joint adapter+DiT checkpoint, not a standalone "
+                "text-encoder adapter. Materialize it into a diffusion-model checkpoint "
+                "and an adapter-only checkpoint, then select that matched pair."
+            )
         return checkpoint_path, metadata
 
     def encode(
@@ -196,6 +213,46 @@ class AnimaQwen35UnifiedPrompt:
             target_ids, device=device, dtype=torch.long
         ).reshape(1, -1)[:, :512]
 
+        architecture = checkpoint_metadata.get("architecture", "")
+        if architecture == V2_ARCHITECTURE:
+            connector_config = {
+                "num_queries": int(checkpoint_metadata.get(
+                    "semantic_query_tokens", "64"
+                )),
+                "resampler_blocks": int(checkpoint_metadata.get(
+                    "semantic_resampler_blocks", "6"
+                )),
+                "resampler_dim": int(checkpoint_metadata.get(
+                    "semantic_resampler_dim", "2048"
+                )),
+                "resampler_heads": int(checkpoint_metadata.get(
+                    "semantic_resampler_heads", "16"
+                )),
+                "mlp_hidden_dim": int(checkpoint_metadata.get(
+                    "semantic_resampler_mlp_hidden_dim", "5632"
+                )),
+                "initialize_from_native": False,
+                "initialize_resampler": False,
+            }
+            expanded_adapter = load_adapter(
+                checkpoint_path=checkpoint_path,
+                native_adapter=native_adapter,
+                device=device,
+                connector_config=connector_config,
+            )
+            return emit_conditioning(
+                expanded_adapter=expanded_adapter,
+                native_adapter=native_adapter,
+                native=native,
+                native_source=native_source,
+                native_metadata=native_metadata,
+                semantic_states=semantic_states,
+                semantic_mask=semantic_mask,
+                adapter_strength=adapter_strength,
+                architecture=architecture,
+                checkpoint_path=checkpoint_path,
+            )
+
         expanded_adapter = ProgressiveQwen35CrossAdapter(
             native_adapter=native_adapter,
             semantic_source_dim=2560,
@@ -215,8 +272,19 @@ class AnimaQwen35UnifiedPrompt:
             semantic_source_mask=semantic_mask,
             include_inserted_blocks=True,
         )
-        if adapter_strength != 1.0:
+        native_context_scale = float(
+            checkpoint_metadata.get("native_context_scale", "1.0")
+        )
+        native_context = None
+        if native_context_scale != 1.0 or adapter_strength != 1.0:
             native_context = native_adapter(source, target_ids)
+        if native_context_scale != 1.0:
+            # Preserve the learned Qwen residual E-N while scaling only the
+            # frozen native anchor: scale*N + (E-N) == E + (scale-1)*N.
+            expanded_context = expanded_context + (
+                native_context_scale - 1.0
+            ) * native_context
+        if adapter_strength != 1.0:
             expanded_context = native_context + float(adapter_strength) * (
                 expanded_context - native_context
             )
@@ -241,6 +309,7 @@ class AnimaQwen35UnifiedPrompt:
             "qwen35_expanded_strength": float(adapter_strength),
             "qwen35_expanded_architecture": EXPECTED_ARCHITECTURE,
             "qwen35_expanded_step": checkpoint_metadata.get("step", ""),
+            "qwen35_native_context_scale": native_context_scale,
         })
         logger.info(
             "Encoded Anima prompt with %s at strength %.2f",

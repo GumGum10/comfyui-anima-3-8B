@@ -2,12 +2,16 @@
 
 Minimal ComfyUI nodes for the
 [`lylogummy/Anima-3.8B`](https://huggingface.co/lylogummy/Anima-3.8B)
-model, its Qwen3.5 4B text encoder, and progressive-cross adapter.
+model, its Qwen3.5 4B text encoder, progressive-cross adapter, and timestep-aware
+Semantic Connector v2. All inference functionality is included in this package;
+`comfyui-qwen35-anima` is not required.
 
-This package registers only:
+This package registers:
 
 - `AnimaQwen35Loader` — Load Qwen3.5 4B (Anima)
 - `AnimaQwen35UnifiedPrompt` — Qwen3.5 Unified Prompt (Anima)
+- `Anima38BV2Loader` — anima.3-8B-v2
+- `Anima38BV2Prompt` — anima.3-8B-v2 Prompt
 
 ## Installation
 
@@ -37,24 +41,48 @@ Restart ComfyUI after installation.
 
 ## Model files
 
-The 3.8B release repository contains the DiT, adapter, and Qwen3.5 encoder. The
-native Qwen3 0.6B encoder and VAE are shared base-Anima dependencies. Download
-the five linked files below. Subfolders are allowed.
+For the v2 release, the DiT and fixed-strength Semantic Connector v2 are one bundled
+checkpoint. The native Qwen3 0.6B encoder and VAE remain shared base-Anima
+dependencies. Subfolders are allowed.
+
+| File | ComfyUI directory |
+| --- | --- |
+| `Anima-3.8B-v2.safetensors` | `models/diffusion_models` |
+| [`qwen35_4b.safetensors`](https://huggingface.co/lylogummy/Anima-3.8B/blob/main/text_encoders/qwen35_4b.safetensors) | `models/text_encoders` |
+| [`qwen_3_06b_base.safetensors`](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/text_encoders/qwen_3_06b_base.safetensors) | `models/text_encoders` |
+| [`qwen_image_vae.safetensors`](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/vae/qwen_image_vae.safetensors) | `models/vae` |
+
+The older separate-model path remains available as a backup:
 
 | File | ComfyUI directory |
 | --- | --- |
 | [`Anima-3.8B.safetensors`](https://huggingface.co/lylogummy/Anima-3.8B/blob/main/difussion_models/Anima-3.8B.safetensors) | `models/diffusion_models` |
 | [`Anima-3.8B-expanded_adapter.safetensors`](https://huggingface.co/lylogummy/Anima-3.8B/blob/main/text_encoders/Anima-3.8B-expanded_adapter.safetensors) | `models/text_encoders` |
-| [`qwen35_4b.safetensors`](https://huggingface.co/lylogummy/Anima-3.8B/blob/main/text_encoders/qwen35_4b.safetensors) | `models/text_encoders` |
-| [`qwen_3_06b_base.safetensors`](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/text_encoders/qwen_3_06b_base.safetensors) | `models/text_encoders` |
-| [`qwen_image_vae.safetensors`](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/vae/qwen_image_vae.safetensors) | `models/vae` |
 
 The adapter dropdown identifies compatible `.safetensors` files by checkpoint
-metadata, so the adapter may use a different filename. It must declare
-`architecture=anima_progressive_qwen35_cross_adapter_v1` and must not contain
-timestep gates or a learnable anchor.
+metadata, so the adapter may use a different filename. Supported architectures:
+
+- `anima_progressive_qwen35_cross_adapter_v1`
+- `anima_qwen35_quality_anchored_semantic_connector_v2`
+
+Semantic Connector v2 is evaluated inside every denoising step because its
+semantic extraction is timestep-aware. The extension includes the required
+Anima sampler patch and keeps a 64-entry conditioning-run registry so ComfyUI
+can safely reuse cached conditioning across repeated generations.
 
 ## Workflow
+
+For v2:
+
+1. Load the bundle with `anima.3-8B-v2`.
+2. Load `qwen_3_06b_base.safetensors` with `CLIPLoader`, using type
+   `stable_diffusion`.
+3. Load `qwen35_4b.safetensors` with `Load Qwen3.5 4B (Anima)`.
+4. Connect all three outputs to `anima.3-8B-v2 Prompt` and enter one prompt.
+5. Send `expanded` to the sampler. Strength is fixed at the trained value of
+   `1.0`; both text encoders are released after their conditioning is produced.
+
+For the backup separate-adapter path:
 
 1. Load `Anima-3.8B.safetensors` with ComfyUI's `UNETLoader`.
 2. Load `qwen_3_06b_base.safetensors` with `CLIPLoader`, using type
@@ -66,6 +94,19 @@ timestep gates or a learnable anchor.
    is available for comparisons or fallback workflows.
 
 A complete API-format example is included at `examples/api_workflow.json`.
+
+## Building the release bundle
+
+`bundle_v2.py` validates that the connector's recorded native-adapter hash
+matches the selected DiT before writing a combined checkpoint. It refuses to
+overwrite an existing output:
+
+```powershell
+python bundle_v2.py `
+  --base path\to\Anima-base.safetensors `
+  --adapter path\to\semantic_connector_v2.safetensors `
+  --output path\to\Anima-3.8B-v2.safetensors
+```
 
 ## Bundled tokenizer
 
@@ -79,7 +120,8 @@ The tokenizer files are unmodified copies from `Qwen/Qwen3.5-4B`, revision
 
 ## Verified configuration
 
-The package has been tested end-to-end with the 52-block Anima 3.8B checkpoint,
-`qwen_3_06b_base.safetensors`, `qwen35_4b.safetensors`, the step-3220
-progressive-cross adapter, sampling, and both the base `qwen_image_vae` and
-Qwen2D-Anime VAE decode paths.
+The package has been tested with the 52-block Anima 3.8B checkpoint,
+`qwen_3_06b_base.safetensors`, `qwen35_4b.safetensors`, progressive-cross v1,
+and the 608M-parameter Semantic Connector v2. A standalone ComfyUI startup test
+is run with only `comfyui-anima-3-8B` enabled to prevent accidental dependencies
+on other custom-node packs.
