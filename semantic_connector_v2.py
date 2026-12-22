@@ -310,6 +310,7 @@ class QualityAnchoredSemanticConnectorV2(nn.Module):
             layer_indices=self.layer_indices,
             operations=operations,
             register_native_adapter=register_native_adapter,
+            initialize_from_native=initialize_from_native,
         )
         model_dim = native_adapter.embed.weight.shape[1]
         num_heads = native_adapter.blocks[0].self_attn.n_heads
@@ -362,7 +363,11 @@ class QualityAnchoredSemanticConnectorV2(nn.Module):
     def _has_unmaterialized_v2_parameters(self) -> bool:
         """ComfyUI's lazy ops expose module weights as ``None`` until loading."""
         return any(
-            hasattr(module, "weight") and module.weight is None
+            (hasattr(module, "weight") and module.weight is None)
+            or (
+                hasattr(module, "in_features")
+                and getattr(module, "weight", None) is None
+            )
             for group in (
                 self.v2_query_norms,
                 self.v2_semantic_norms,
