@@ -24,6 +24,7 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
         layer_indices: Sequence[int],
         operations,
         register_native_adapter: bool = True,
+        initialize_from_native: bool = True,
     ) -> None:
         super().__init__()
         if register_native_adapter:
@@ -73,7 +74,7 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
             dtype=dtype,
         ))
 
-        if not self._has_unmaterialized_parameters():
+        if initialize_from_native and not self._has_unmaterialized_parameters():
             self._initialize_from_native()
         self.set_trainability()
 
@@ -87,7 +88,11 @@ class ProgressiveQwen35CrossAdapter(nn.Module):
 
     def _has_unmaterialized_parameters(self) -> bool:
         return any(
-            hasattr(module, "weight") and module.weight is None
+            (hasattr(module, "weight") and module.weight is None)
+            or (
+                hasattr(module, "in_features")
+                and getattr(module, "weight", None) is None
+            )
             for module in self.modules()
         )
 
